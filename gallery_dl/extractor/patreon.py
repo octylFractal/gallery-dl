@@ -7,6 +7,7 @@
 # published by the Free Software Foundation.
 
 """Extractors for https://www.patreon.com/"""
+from collections import OrderedDict
 
 from .common import Extractor, Message
 from .. import text, util, dt, exception
@@ -43,6 +44,7 @@ class PatreonExtractor(Extractor):
 
     def items(self):
         generators = self._build_file_generators(self.config("files"))
+        dedupe_images = self.config("dedupe-images", False)
 
         for post in self.posts():
 
@@ -51,34 +53,41 @@ class PatreonExtractor(Extractor):
                 self.log.warning("Not allowed to view post %s", post["id"])
                 continue
 
+            files = self._skip_same_hash(
+                itertools.chain.from_iterable(g(post) for g in generators)
+            )
+            if dedupe_images:
+                files = self._dedupe_images(files)
+
             post["num"] = 0
-            hashes = set()
-            for kind, url_metadata, url, name in itertools.chain.from_iterable(
-                    g(post) for g in generators):
-                fhash = self._filehash(url)
-                if fhash not in hashes or not fhash:
-                    hashes.add(fhash)
-                    post["hash"] = fhash
-                    post["type"] = kind
-                    if url_metadata is not None:
-                        post["url_metadata"] = url_metadata
-                    post["num"] += 1
-                    text.nameext_from_url(name, post)
-                    if text.ext_from_url(url) == "m3u8":
-                        url = "ytdl:" + url
-                        headers = {"referer": self.root + "/"}
-                        post["_ytdl_manifest"] = "hls"
-                        post["_ytdl_manifest_headers"] = headers
-                        post["_ytdl_extra"] = {"http_headers": headers}
-                        post["extension"] = "mp4"
-                    yield Message.Url, url, post
-                else:
-                    self.log.debug("skipping %s (%s %s)", url, fhash, kind)
+            for kind, url_metadata, url, name, fhash in files:
+                post["hash"] = fhash
+                post["type"] = kind
+                post["num"] += 1
+                text.nameext_from_url(name, post)
+                if text.ext_from_url(url) == "m3u8":
+                    url = "ytdl:" + url
+                    headers = {"referer": self.root + "/"}
+                    post["_ytdl_manifest"] = "hls"
+                    post["_ytdl_manifest_headers"] = headers
+                    post["_ytdl_extra"] = {"http_headers": headers}
+                    post["extension"] = "mp4"
+                yield Message.Url, url, post
 
     def finalize(self):
         if self._cursor:
             self.log.info("Use '-o cursor=%s' to continue downloading "
                           "from the current position", self._cursor)
+
+    def _skip_same_hash(self, urls):
+        hashes = set()
+        for kind, url_metadata, url, name in urls:
+            fhash = self._filehash(url)
+            if fhash not in hashes or not fhash:
+                hashes.add(fhash)
+                yield kind, url_metadata, url, name, fhash
+            else:
+                self.log.debug("skipping %s (%s %s)", url, fhash, kind)
 
     def _postfile(self, post):
         if postfile := post.get("post_file"):
@@ -129,6 +138,42 @@ class PatreonExtractor(Extractor):
                     content, '<img data-media-id="', '>'):
                 if url := text.extr(img, 'src="', '"'):
                     yield "content", None, url, self._filename(url) or url
+
+    def _dedupe_images(self, files):
+        """
+        Deduplicate images that have similar filenames in the same post.
+        Picks the one with the most pixels as reported by Patreon.
+        """
+        image_extensions = self.config(
+            "dedupe-images-extensions",
+            ("jpg", "jpeg", "png", "webp", "gif")
+        )
+        best_pixels = dict()
+        best_file = OrderedDict()
+        for idx, file in enumerate(files):
+            kind, url_metadata, _, name, _ = file
+            data = {}
+            text.nameext_from_url(name, data)
+            if url_metadata is None or data["extension"] not in image_extensions:
+                # Use index to avoid conflict with other files if they have
+                # multiple extensions
+                best_file[idx] = file
+                continue
+            key = data["filename"]
+            if kind in {"image", "image_large"}:
+                dimensions = url_metadata["metadata"]["dimensions"]
+                pixels = dimensions["w"] * dimensions["h"]
+            elif kind == "postfile":
+                pixels = url_metadata["width"] * url_metadata["height"]
+            else:
+                dimensions = url_metadata.get("metadata", {}).get("dimensions", {})
+                pixels = dimensions.get("w", 0) * dimensions.get("h", 0)
+            if key not in best_pixels or best_pixels[key] < pixels:
+                best_pixels[key] = pixels
+                best_file[key] = file
+                # Keep the file at the end to preserve order from `files`
+                best_file.move_to_end(key)
+        return best_file.values()
 
     def posts(self):
         """Return all relevant post objects"""
